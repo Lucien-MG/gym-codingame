@@ -11,14 +11,14 @@ from .utils import SumTree
 # ---------------------------------------------------------------------------
 # Hyperparameters
 # ---------------------------------------------------------------------------
-BATCH_SIZE = 125
+BATCH_SIZE = 256
 GAMMA = 0.95
-LR = 1e-4
+LR = 2e-5
 ADAM_EPS = 1.5e-4
-MEMORY_SIZE = 10000 
-MIN_MEMORY_SIZE = 1000
-TARGET_UPDATE = 2000 
-NOISY_STD = 0.5
+MEMORY_SIZE = 8000 
+MIN_MEMORY_SIZE = 500
+TARGET_UPDATE = 2000
+NOISY_STD = 0.7
 
 # Distributional (C51)
 V_MIN = -10.0
@@ -26,7 +26,7 @@ V_MAX = 10.0
 ATOM_SIZE = 51
 
 # Multi-step
-N_STEP = 3
+N_STEP = 4
 
 # PER
 ALPHA = 0.6
@@ -172,17 +172,17 @@ class RainbowDQN(nn.Module):
 
         # Feature extractor
         self.feature_layer = nn.Sequential(
-            nn.Linear(in_dim, 128),
+            nn.Linear(in_dim, 256),
             nn.ReLU(),
         )
 
         # Advantage stream (Noisy)
-        self.advantage_hidden = NoisyLinear(128, 128)
-        self.advantage_layer = NoisyLinear(128, action_dim * atom_size)
+        self.advantage_hidden = NoisyLinear(256, 256)
+        self.advantage_layer = NoisyLinear(256, action_dim * atom_size)
 
         # Value stream (Noisy)
-        self.value_hidden = NoisyLinear(128, 128)
-        self.value_layer = NoisyLinear(128, atom_size)
+        self.value_hidden = NoisyLinear(256, 256)
+        self.value_layer = NoisyLinear(256, atom_size)
 
     def forward(self, x):
         dist = self.dist(x)
@@ -233,7 +233,11 @@ class RainbowAgent:
         self.target_net.load_state_dict(self.policy_net.state_dict())
         self.target_net.eval()
         
-        self.optimizer = optim.Adam(self.policy_net.parameters(), lr=LR, eps=ADAM_EPS)
+        # self.optimizer = optim.Adam(self.policy_net.parameters(), lr=LR, eps=ADAM_EPS)
+        self.optimizer = optim.SGD(self.policy_net.parameters(), lr=LR*100, momentum=0.9, nesterov=True)
+        # self.optimizer = optim.Adadelta(self.policy_net.parameters())
+        # self.optimizer = optim.Adadelta(self.policy_net.parameters())
+
         self.memory = RainbowReplayBuffer(MEMORY_SIZE, n_step=N_STEP, gamma=GAMMA)
         
         self.steps_done = 0

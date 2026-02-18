@@ -23,13 +23,15 @@ sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from examples.agents.dqn_agent import DQNAgent, FrozenDQNAgent, TARGET_UPDATE as DQN_TARGET_UPDATE
 from examples.agents.ddpg_agent import DDPGAgent, FrozenDDPGAgent
 from examples.agents.rainbow_agent import RainbowAgent, FrozenRainbowAgent, TARGET_UPDATE as RAINBOW_TARGET_UPDATE
+from examples.agents.sac_agent import SACAgent, FrozenSACAgent
+from examples.agents.iqn_agent import IQNAgent, FrozenIQNAgent
 from examples.agents.utils import RandomAgent
 from examples.agents.elo import EloRating
 
 # ---------------------------------------------------------------------------
 # Hyperparameters & Constants
 # ---------------------------------------------------------------------------
-WIN_RATE_THRESHOLD = 0.9
+WIN_RATE_THRESHOLD = 0.8
 WIN_RATE_WINDOW = 1000
 CHECKPOINT_BASE_DIR = "./checkpoints_league"
 LOG_DIR_BASE = "./runs"
@@ -43,20 +45,24 @@ def get_agent_classes(agent_type):
         return DDPGAgent, FrozenDDPGAgent
     elif agent_type == 'rainbow':
         return RainbowAgent, FrozenRainbowAgent
+    elif agent_type == 'sac':
+        return SACAgent, FrozenSACAgent
+    elif agent_type == 'iqn':
+        return IQNAgent, FrozenIQNAgent
     else:
         raise ValueError(f"Unknown agent type: {agent_type}")
 
 def create_agent(agent_class, state_dim, action_dim):
     # Constructor signatures differ slightly or handled by **kwargs if cleaner options used
     # But here we know the specific classes.
-    if agent_class in [DQNAgent, DDPGAgent]:
+    if agent_class in [DQNAgent, DDPGAgent, SACAgent, IQNAgent]:
         return agent_class(state_dim, action_dim)
     elif agent_class == RainbowAgent:
         return agent_class(action_dim, in_dim=state_dim)
     return agent_class(state_dim, action_dim) # Fallback
 
 def create_frozen_agent(frozen_class, state_dim, action_dim, model_dict):
-    if frozen_class in [FrozenDQNAgent, FrozenDDPGAgent]:
+    if frozen_class in [FrozenDQNAgent, FrozenDDPGAgent, FrozenSACAgent, FrozenIQNAgent]:
         return frozen_class(state_dim, action_dim, model_dict=model_dict)
     elif frozen_class == FrozenRainbowAgent:
         return frozen_class(action_dim, in_dim=state_dim, model_dict=model_dict)
@@ -64,9 +70,9 @@ def create_frozen_agent(frozen_class, state_dim, action_dim, model_dict):
 
 def main():
     parser = argparse.ArgumentParser(description="League Training")
-    parser.add_argument("--agent", type=str, required=True, choices=['dqn', 'ddpg', 'rainbow'], help="Agent type to train")
+    parser.add_argument("--agent", type=str, required=True, choices=['dqn', 'ddpg', 'rainbow', 'sac', 'iqn'], help="Agent type to train")
     parser.add_argument("--run_name", type=str, default="default", help="Suffix for run name")
-    parser.add_argument("--episodes", type=int, default=300000, help="Number of episodes")
+    parser.add_argument("--episodes", type=int, default=50_000, help="Number of episodes")
     args = parser.parse_args()
 
     agent_type = args.agent
@@ -112,13 +118,16 @@ def main():
     
     print(f"Starting {agent_type.upper()} League Training ({args.episodes} episodes)...")
     
+    current_win_rate_threshold = WIN_RATE_THRESHOLD
+
     for i_episode in range(args.episodes):
         env.reset()
-        if hasattr(main_agent, "noise"): main_agent.noise.reset()
-        if hasattr(main_agent, "reset_noise"): main_agent.reset_noise() # Rainbow
 
         # Pick opponent
-        opp_name, opponent = random.choice(opponent_pool)
+        if len(opponent_pool) > 1 and random.random() < 0.6:
+            opp_name, opponent = opponent_pool[-1]
+        else:
+            opp_name, opponent = random.choice(opponent_pool)
         
         is_main_p0 = random.random() < 0.5
         
@@ -164,6 +173,9 @@ def main():
                             if isinstance(loss, tuple): # DDPG
                                 writer.add_scalar("Loss/Critic", loss[0], main_agent.steps_done)
                                 writer.add_scalar("Loss/Actor", loss[1], main_agent.steps_done)
+                            elif isinstance(loss, dict): # SAC
+                                for k, v in loss.items():
+                                    writer.add_scalar(f"Loss/{k}", v, main_agent.steps_done)
                             else:
                                 writer.add_scalar("Loss/Value", loss, main_agent.steps_done)
                         
@@ -193,6 +205,9 @@ def main():
             if isinstance(current_agent, (DDPGAgent, FrozenDDPGAgent)):
                 act_int, act_cont = current_agent.select_action(obs_vec, mask, training=is_training)
                 stored_action = act_cont # DDPG stores continuous
+            elif isinstance(current_agent, (SACAgent, FrozenSACAgent, IQNAgent, FrozenIQNAgent)):
+                act_int = current_agent.select_action(obs_vec, mask, training=is_training)
+                stored_action = act_int
             else:
                 act_int = current_agent.select_action(obs_vec, mask, training=is_training)
                 stored_action = act_int # DQN stores discrete
@@ -234,12 +249,24 @@ def main():
             elif hasattr(main_agent, "beta"): # Rainbow/PER
                 writer.add_scalar("League/Beta", main_agent.beta, i_episode)
 
+            if agent_type == 'rainbow':
+                pol = main_agent.policy_net
+                for n, l in [("Adv_Hidden", pol.advantage_hidden), ("Adv_Out", pol.advantage_layer), ("Val_Hidden", pol.value_hidden), ("Val_Out", pol.value_layer)]:
+                    writer.add_scalar(f"Noisy/{n}_mu", l.weight_mu.abs().mean().item(), i_episode); writer.add_scalar(f"Noisy/{n}_sigma", l.weight_sigma.abs().mean().item(), i_episode)
+
         if (i_episode + 1) % 100 == 0:
             print(f"Ep {i_episode+1:>4d} | WR: {win_rate:.2f} | ELO: {new_rating_main:.0f} | Opp: {opp_name} ({new_rating_opp:.0f})")
 
         # Freeze Logic
-        if len(win_history) >= WIN_RATE_WINDOW and win_rate >= WIN_RATE_THRESHOLD:
-            print(f"!!! FREEZING AGENT (WR {win_rate:.2f} >= {WIN_RATE_THRESHOLD}) !!!")
+        if len(win_history) >= WIN_RATE_WINDOW and win_rate >= current_win_rate_threshold:
+            print(f"!!! FREEZING AGENT (WR {win_rate:.2f} >= {current_win_rate_threshold}) !!!")
+            # current_win_rate_threshold -= 0.05
+
+            print(f"!!! NEW THRESHOLD {current_win_rate_threshold:.2f} !!!")
+
+            print("Resetting exploration")
+            if hasattr(main_agent, "noise"): main_agent.noise.reset()
+            if hasattr(main_agent, "reset_noise"): main_agent.reset_noise() # Rainbow
             
             frozen_count += 1
             frozen_name = f"Frozen_v{frozen_count}"
@@ -264,6 +291,11 @@ def main():
             # Reset history
             win_history.clear()
             print(f"Pool size: {len(opponent_pool)}. History reset.")
+
+    # Save Final Model
+    final_path = os.path.join(checkpoint_dir, "final_agent.pth")
+    main_agent.save(final_path)
+    print(f"Final model saved to {final_path}")
 
     if writer: writer.close()
     env.close()
